@@ -4,6 +4,7 @@ import requests
 import asyncio
 from types import TracebackType
 import aiohttp 
+
 def normalize_url(url: str) -> str:
     parsed_url = urlparse(url)
     full_path = f"{parsed_url.netloc}{parsed_url.path}"
@@ -80,14 +81,18 @@ def extract_page_data(html: str, page_url: str) -> PageData:
 # class 
 
 class AsyncCrawler:
-    def __init__(self, base_url) -> None:
+    def __init__(self, base_url: str, max_concurrency: int, max_pages: int) -> None:
         self.base_url = base_url
         self.base_domain = urlparse(self.base_url).netloc
         self.page_data: dict[str, PageData] = {}
         self.lock = asyncio.Lock()
-        self.max_concurrency = 3
+        self.visited: set[str] = set()
+        self.max_concurrency = max_concurrency
         self.semaphore = asyncio.Semaphore(self.max_concurrency)
         self.session: aiohttp.ClientSession | None = None
+        self.max_pages = max_pages
+        self.should_stop = False
+        self.all_tasks: set[asyncio.Task[None]] = set()
     
     async def __aenter__(self):
         self.session = aiohttp.ClientSession()
@@ -99,15 +104,21 @@ class AsyncCrawler:
 
     async def add_page_visit(self, normalized_url: str) -> bool:
         async with self.lock:
+            if self.should_stop:
+                return False
             if normalized_url in self.page_data:
                 return False
-            else:
-                return True
-
+            if len(self.visited) >= self.max_pages:
+                self.should_stop = True
+                print("Reached maximum number of pages to crawl.")
+                return False
+            self.visited.add(normalized_url)
+            return True
     async def get_html(self, url: str) -> str | None:
+        if self.session is None:
+            return None
         try:
-            assert self.session is not None
-            async with self.session.get(url, headers={"User-agent": "BootCrawler/1.0"}) as res:
+            async with self.session.get(url) as res:
                 if res.status >=400:
                     print(f'Error: HTTP {res.status} for {url}')
                     return None
@@ -121,6 +132,8 @@ class AsyncCrawler:
             return None
 
     async def crawl_page(self, current_url: str) -> None:
+        if self.should_stop:
+            return 
         curr_url_obj = urlparse(current_url)
         if curr_url_obj.netloc != self.base_domain:
             return
@@ -131,9 +144,6 @@ class AsyncCrawler:
             return
         
         async with self.semaphore:
-            print(
-                f"Crawling {current_url} (Active: {self.max_concurrency - self.semaphore._value})"
-            )
             html = await self.get_html(current_url)
             if html is None:
                 return
@@ -141,17 +151,22 @@ class AsyncCrawler:
             async with self.lock:
                 self.page_data[normalized_url] = page_info
             next_urls = get_urls_from_html(html, self.base_url)
-
+        if self.should_stop:
+            return
         tasks: list[asyncio.Task[None]] = []
         for next_url in next_urls:
-            tasks.append(asyncio.create_task(self.crawl_page(next_url)))
-        if tasks:
-            await asyncio.gather(*tasks)
-
+            task = asyncio.create_task(self.crawl_page(next_url))
+            tasks.append(task)
+            self.all_tasks.add(task)
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                for task in tasks:
+                    self.all_tasks.discard(task)
     async def crawl(self) -> dict[str, PageData]:
         await self.crawl_page(self.base_url)
         return self.page_data
 
-async def crawl_site_async(base_url: str) -> dict[str, PageData]:
-    async with AsyncCrawler(base_url) as crawler:
+async def crawl_site_async(base_url: str, max_concurrency: int, max_pages: int) -> dict[str, PageData]:
+    async with AsyncCrawler(base_url, max_concurrency, max_pages) as crawler:
         return await crawler.crawl()
